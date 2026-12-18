@@ -2,7 +2,15 @@ package org.openplay.player
 
 import android.app.PictureInPictureParams
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.provider.MediaStore
+import android.view.PixelCopy
+import android.view.SurfaceView
+import android.view.TextureView
+import android.view.WindowManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -32,6 +40,7 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import java.util.Locale
 
@@ -55,6 +64,15 @@ class PlayerActivity : ComponentActivity() {
     private var boost: Boost? = null
     private var audioRestoredFor: String? = null
     private var pendingExtSub = false
+    private var playerView: PlayerView? = null
+    private var extSubUri: Uri? = null
+    private var extSubName = ""
+    private var sleepRunnable: Runnable? = null
+    private var sleepAtEnd = false
+    private var abA = 0L
+    private var abB = 0L
+    private var bgBeforeAudioOnly = false
+    private var resumeOnStart = false
     private val audioPrefs by lazy { getSharedPreferences("audio_choice", MODE_PRIVATE) }
     private var audioGroups: List<Tracks.Group> = emptyList()
     private var textGroups: List<Tracks.Group> = emptyList()
@@ -66,7 +84,18 @@ class PlayerActivity : ComponentActivity() {
 
     private val listener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
-            Toast.makeText(this@PlayerActivity, getString(R.string.unsupported), Toast.LENGTH_LONG).show()
+            ui.error = getString(R.string.unsupported)
+        }
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) ui.error = null
+        }
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            ui.error = null
+            ui.abState = 0; abRunnable?.let { handler.removeCallbacks(it) }
+            extSubUri = null; ui.extSubActive = false; ui.subDelayMs = 0L
+            if (sleepAtEnd && (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)) {
+                controller?.pause(); clearSleep()
+            }
         }
         override fun onTracksChanged(tracks: Tracks) = refreshTracks(tracks)
         override fun onTrackSelectionParametersChanged(parameters: TrackSelectionParameters) {
@@ -78,6 +107,8 @@ class PlayerActivity : ComponentActivity() {
             }
         }
     }
+
+    private var abRunnable: Runnable? = null
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -110,6 +141,8 @@ class PlayerActivity : ComponentActivity() {
         ui.decoder = Prefs.int(this, "decoder", 1)
         ui.swipeGain = floatArrayOf(0.6f, 1f, 1.5f)[Prefs.int(this, "swipe", 1).coerceIn(0, 2)]
         ui.resizeIndex = Prefs.int(this, "resize", 0).coerceIn(0, 2)
+        ui.subSize = Prefs.int(this, "sub_size", 1).coerceIn(0, 3)
+        ui.subColor = Prefs.int(this, "sub_color", 0).coerceIn(0, 3)
         if (ui.orientation != 0) applyOrientation(ui.orientation, false)
 
         actions = PlayerActions(
@@ -136,21 +169,27 @@ class PlayerActivity : ComponentActivity() {
                 val names = listOf(R.string.orient_auto, R.string.orient_landscape, R.string.orient_portrait).map { getString(it) }
                 ui.hud = names[ui.orientation] + (if (ui.orientation != 0) " · " + getString(R.string.hud_locked) else "")
             },
-            onLoop = {
-                ui.loop = !ui.loop
-                controller?.repeatMode = if (ui.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-                ui.hud = getString(R.string.opt_loop) + ": " + getString(if (ui.loop) R.string.on else R.string.off)
+            onRepeat = {
+                ui.repeat = (ui.repeat + 1) % 3
+                controller?.repeatMode = repeatModeOf(ui.repeat)
+                ui.hud = getString(listOf(R.string.rep_off, R.string.rep_all, R.string.rep_one)[ui.repeat])
+            },
+            onShuffle = {
+                ui.shuffle = !ui.shuffle
+                controller?.shuffleModeEnabled = ui.shuffle
+                ui.hud = getString(if (ui.shuffle) R.string.shuffle_on else R.string.shuffle_off)
             },
             onDecoder = { changeDecoder(it) },
             onAudio = { selectAudio(it) },
             onSub = { selectSub(it) },
             onLoadSub = { pickSubtitle.launch(arrayOf("*/*")) },
-            onPlayItem = { controller?.seekToDefaultPosition(it) },
-            onNext = { controller?.seekToNextMediaItem() },
-            onPrev = { controller?.seekToPreviousMediaItem() },
+            onPlayItem = { controller?.let { c -> c.seekToDefaultPosition(it); c.play() } },
+            onNext = { controller?.let { c -> c.seekToNextMediaItem(); c.play() } },
+            onPrev = { controller?.let { c -> c.seekToPreviousMediaItem(); c.play() } },
             onResize = {
+                if (ui.zoom != 1f) { ui.zoom = 1f; ui.panX = 0f; ui.panY = 0f; ui.hud = "100%" } else {
                 ui.resizeIndex = (ui.resizeIndex + 1) % resizeModes.size
-                ui.hud = getString(listOf(R.string.aspect_fit, R.string.aspect_fill, R.string.aspect_zoom)[ui.resizeIndex])
+                ui.hud = getString(listOf(R.string.aspect_fit, R.string.aspect_fill, R.string.aspect_zoom)[ui.resizeIndex]) }
             },
             onBrightness = { ui.hud = sys.brightnessBy(it) },
             onVolumeSteps = { ui.hud = sys.volumeBy(it); boost?.set(Prefs.int(this, "boost", 100)) },
@@ -159,7 +198,24 @@ class PlayerActivity : ComponentActivity() {
                 Prefs.setBool(this, "bg", ui.bgPlay); Prefs.setInt(this, "resize", ui.resizeIndex)
                 ui.hud = getString(R.string.hud_saved)
             },
-            onHold = { on -> controller?.setPlaybackSpeed(if (on) 2f else ui.speed) }
+            onHold = { on -> controller?.setPlaybackSpeed(if (on) 2f else ui.speed) },
+            onSleep = { setSleep(it) },
+            onAB = { toggleAB() },
+            onMute = {
+                ui.muted = !ui.muted
+                controller?.volume = if (ui.muted) 0f else 1f
+                ui.hud = getString(if (ui.muted) R.string.hud_muted else R.string.hud_unmuted)
+            },
+            onShot = { takeShot() },
+            onInfo = { buildInfo() },
+            onAudioOnly = { toggleAudioOnly() },
+            onSubStyle = { size, color ->
+                ui.subSize = size; ui.subColor = color
+                Prefs.setInt(this, "sub_size", size); Prefs.setInt(this, "sub_color", color)
+                applySubStyle()
+            },
+            onSubDelay = { shiftSub(it) },
+            onOpenOther = { openOther() }
         )
         ui.playlist = items; ui.index = startIndex
 
@@ -167,8 +223,13 @@ class PlayerActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Box(Modifier.fillMaxSize().background(Color.Black)) {
                     AndroidView(
-                        factory = { ctx -> PlayerView(ctx).apply { useController = false } },
-                        update = { it.player = controller; it.resizeMode = resizeModes[ui.resizeIndex] },
+                        factory = { ctx -> PlayerView(ctx).apply { useController = false }.also { playerView = it; applySubStyle() } },
+                        update = {
+                            it.player = controller
+                            it.resizeMode = resizeModes[ui.resizeIndex]
+                            it.scaleX = ui.zoom; it.scaleY = ui.zoom
+                            it.translationX = ui.panX; it.translationY = ui.panY
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                     PlayerUi(ui, actions)
@@ -200,6 +261,7 @@ class PlayerActivity : ComponentActivity() {
         } else {
             val p = ExoPlayer.Builder(this)
                 .setRenderersFactory(Decoders.factory(this))
+                .setMediaSourceFactory(openPlaySources(this))
                 .setAudioAttributes(
                     AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true
                 )
@@ -221,7 +283,12 @@ class PlayerActivity : ComponentActivity() {
             .apply { if (lang.isNotEmpty()) setPreferredAudioLanguage(lang) }.build()
         p.setMediaItems(items.map { MediaItem.fromUri(it.uri) }, index, pos)
         p.setPlaybackSpeed(ui.speed)
-        p.repeatMode = if (ui.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        p.repeatMode = repeatModeOf(ui.repeat)
+        p.shuffleModeEnabled = ui.shuffle
+        p.volume = if (ui.muted) 0f else 1f
+        if (ui.audioOnly) {
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true).build()
+        }
         p.prepare()
         if (autoplay) p.play()
     }
@@ -318,9 +385,6 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun addSubtitle(sub: Uri) {
-        val c = controller ?: return
-        val i = c.currentMediaItemIndex
-        val cur = c.currentMediaItem ?: return
         val name = contentResolver.query(sub, null, null, null, null)?.use {
             if (it.moveToFirst()) it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null
         } ?: ""
@@ -329,6 +393,16 @@ class PlayerActivity : ComponentActivity() {
             name.endsWith(".ass", true) || name.endsWith(".ssa", true) -> MimeTypes.TEXT_SSA
             else -> MimeTypes.APPLICATION_SUBRIP
         }
+        extSubUri = sub; extSubName = name
+        ui.subDelayMs = 0L
+        ui.extSubActive = name.endsWith(".srt", true) || name.endsWith(".vtt", true)
+        loadSub(sub, name, mime)
+    }
+
+    private fun loadSub(sub: Uri, name: String, mime: String) {
+        val c = controller ?: return
+        val i = c.currentMediaItemIndex
+        val cur = c.currentMediaItem ?: return
         val cfg = MediaItem.SubtitleConfiguration.Builder(sub)
             .setId("ext_sub").setLabel(name.ifBlank { "Subtitle" })
             .setMimeType(mime).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
@@ -337,6 +411,160 @@ class PlayerActivity : ComponentActivity() {
         pendingExtSub = true
         c.replaceMediaItem(i, cur.buildUpon().setSubtitleConfigurations(existing + cfg).build())
         c.seekTo(i, pos)
+    }
+
+    private fun shiftSub(delta: Long) {
+        val src = extSubUri ?: return
+        val total = ui.subDelayMs + delta
+        val r = SubShift.shifted(this, src, total) ?: return
+        ui.subDelayMs = total
+        loadSub(r.first, extSubName, if (r.second) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP)
+    }
+
+    private fun applySubStyle() {
+        val sv = playerView?.subtitleView ?: return
+        val base = 0.0533f
+        sv.setFractionalTextSize(base * floatArrayOf(0.75f, 1f, 1.4f, 1.9f)[ui.subSize.coerceIn(0, 3)])
+        val colors = intArrayOf(android.graphics.Color.WHITE, android.graphics.Color.YELLOW, 0xFF7CFC00.toInt(), android.graphics.Color.CYAN)
+        sv.setStyle(CaptionStyleCompat(colors[ui.subColor.coerceIn(0, 3)], android.graphics.Color.TRANSPARENT,
+            android.graphics.Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_OUTLINE, android.graphics.Color.BLACK, null))
+    }
+
+    // ---------- extras: repeat, sleep timer, A-B, screenshot, info, audio only ----------
+
+    private fun repeatModeOf(r: Int) = when (r) { 1 -> Player.REPEAT_MODE_ALL; 2 -> Player.REPEAT_MODE_ONE; else -> Player.REPEAT_MODE_OFF }
+
+    private fun clearSleep() {
+        sleepRunnable?.let { handler.removeCallbacks(it) }
+        sleepRunnable = null; sleepAtEnd = false
+        ui.sleepCode = 0; ui.sleepLabel = null
+    }
+
+    private fun setSleep(code: Int) {
+        clearSleep()
+        if (code == 0) { ui.hud = getString(R.string.sleep_off); return }
+        ui.sleepCode = code
+        val what = if (code < 0) getString(R.string.sleep_end) else getString(R.string.sleep_minutes, code)
+        ui.sleepLabel = getString(R.string.sleep_set, what)
+        ui.hud = ui.sleepLabel
+        if (code < 0) { sleepAtEnd = true; return }
+        val r = Runnable { controller?.pause(); clearSleep() }
+        sleepRunnable = r
+        handler.postDelayed(r, code * 60_000L)
+    }
+
+    private fun toggleAB() {
+        val c = controller ?: return
+        when (ui.abState) {
+            0 -> { abA = c.currentPosition; ui.abState = 1; ui.hud = getString(R.string.ab_a_set) }
+            1 -> {
+                abB = c.currentPosition
+                if (abB - abA < 500) { ui.abState = 0; ui.hud = getString(R.string.ab_off); return }
+                ui.abState = 2; ui.hud = getString(R.string.ab_looping)
+                val r = object : Runnable {
+                    override fun run() {
+                        controller?.let { p -> if (p.currentPosition >= abB) p.seekTo(abA) }
+                        handler.postDelayed(this, 150)
+                    }
+                }
+                abRunnable = r
+                handler.post(r)
+            }
+            else -> {
+                ui.abState = 0; abRunnable?.let { handler.removeCallbacks(it) }; abRunnable = null
+                ui.hud = getString(R.string.ab_off)
+            }
+        }
+    }
+
+    private fun toggleAudioOnly() {
+        ui.audioOnly = !ui.audioOnly
+        controller?.let { c ->
+            c.trackSelectionParameters = c.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, ui.audioOnly).build()
+        }
+        if (ui.audioOnly) {
+            bgBeforeAudioOnly = ui.bgPlay
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (!ui.bgPlay) { ui.bgPlay = true; switchEngine(true) }   // the screen may turn off, so the service keeps playing
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (!bgBeforeAudioOnly && ui.bgPlay) { ui.bgPlay = false; switchEngine(false) }
+        }
+        ui.hud = getString(if (ui.audioOnly) R.string.hud_audio_only_on else R.string.hud_audio_only_off)
+    }
+
+    private fun takeShot() {
+        val v = playerView?.videoSurfaceView
+        try {
+            when (v) {
+                is SurfaceView -> {
+                    if (v.width <= 0 || v.height <= 0) { shotFailed(); return }
+                    val bmp = Bitmap.createBitmap(v.width, v.height, Bitmap.Config.ARGB_8888)
+                    PixelCopy.request(v, bmp, { res -> if (res == PixelCopy.SUCCESS) saveShot(bmp) else shotFailed() }, handler)
+                }
+                is TextureView -> v.bitmap?.let { saveShot(it) } ?: shotFailed()
+                else -> shotFailed()
+            }
+        } catch (e: Exception) { shotFailed() }
+    }
+
+    private fun shotFailed() { ui.hud = getString(R.string.shot_failed) }
+
+    private fun saveShot(bmp: Bitmap) {
+        Thread {
+            val ok = try {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "OpenPlay_" + System.currentTimeMillis() + ".png")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    if (android.os.Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/OpenPlay")
+                }
+                val u = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                u != null && contentResolver.openOutputStream(u)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) } == true
+            } catch (e: Exception) { false }
+            runOnUiThread { ui.hud = getString(if (ok) R.string.shot_saved else R.string.shot_failed) }
+        }.start()
+    }
+
+    private fun buildInfo() {
+        val c = controller ?: return
+        val rows = ArrayList<Pair<String, String>>()
+        val item = items.getOrNull(c.currentMediaItemIndex)
+        item?.let {
+            rows += getString(R.string.sort_name) to titleOf(it)
+            val size = try {
+                contentResolver.query(it.uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { q ->
+                    if (q.moveToFirst()) q.getLong(0) else 0L
+                } ?: 0L
+            } catch (e: Exception) { 0L }
+            if (size > 0) rows += getString(R.string.sort_size) to fmtSize(size)
+        }
+        if (c.duration > 0) rows += getString(R.string.sort_duration) to fmtTime(c.duration)
+        val tracks = c.currentTracks.groups
+        tracks.firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }?.getTrackFormat(0)?.let { f ->
+            if (f.width > 0) rows += getString(R.string.d_resolution) to "${f.width} × ${f.height}"
+            rows += getString(R.string.info_video) to ((f.codecs ?: f.sampleMimeType ?: "").ifBlank { "?" })
+            if (f.frameRate > 0) rows += getString(R.string.info_fps) to String.format(Locale.US, "%.2f fps", f.frameRate)
+            if (f.bitrate > 0) rows += getString(R.string.info_bitrate) to (f.bitrate / 1000).toString() + " kbps"
+        }
+        tracks.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }?.getTrackFormat(0)?.let { f ->
+            rows += getString(R.string.info_audio) to ((f.codecs ?: f.sampleMimeType ?: "").ifBlank { "?" } +
+                (if (f.channelCount > 0) " · ${f.channelCount} ch" else "") + (if (f.sampleRate > 0) " · ${f.sampleRate} Hz" else ""))
+        }
+        if (rows.isEmpty()) rows += getString(R.string.info_none) to ""
+        ui.info = rows
+    }
+
+    private fun openOther() {
+        val uri = items.getOrNull(controller?.currentMediaItemIndex ?: ui.index)?.uri ?: return
+        try {
+            val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val chooser = Intent.createChooser(view, getString(R.string.err_open_other))
+                .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(this, PlayerActivity::class.java)))
+            startActivity(chooser)
+        } catch (e: Exception) {
+            Toast.makeText(this, getString(R.string.err_no_other), Toast.LENGTH_SHORT).show()
+        }
     }
 
     // ---------- lifecycle ----------
@@ -360,11 +588,18 @@ class PlayerActivity : ComponentActivity() {
             prefs.edit().putLong(it.uri.toString(), c.currentPosition).apply()
             Recents.record(this, it.uri, titleOf(it), c.currentPosition, c.duration.coerceAtLeast(0L), source)
         }
-        if (!isInPictureInPictureMode && !ui.bgPlay) c.pause()
+        if (!isInPictureInPictureMode && !ui.bgPlay) { resumeOnStart = c.playWhenReady; c.pause() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (resumeOnStart) { resumeOnStart = false; controller?.play() }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
+        sleepRunnable?.let { handler.removeCallbacks(it) }
+        abRunnable?.let { handler.removeCallbacks(it) }
         releaseEngine()   // background mode keeps playing in the service; otherwise the player is simply released
         super.onDestroy()
     }

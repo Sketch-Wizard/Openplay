@@ -77,6 +77,10 @@ private fun PinScreen(onUnlocked: () -> Unit) {
         }
     )
 
+    val bioOn = remember { !creating && Prefs.bool(ctx, "bio", false) && Bio.available(ctx) }
+    fun askBio() = Bio.prompt(ctx, ctx.getString(R.string.bio_title), ctx.getString(R.string.bio_use_pin)) { onUnlocked() }
+    LaunchedEffect(Unit) { if (bioOn) askBio() }
+
     fun press(d: String) {
         if (entry.length >= 5) return
         entry += d; msg = ""
@@ -123,11 +127,11 @@ private fun PinScreen(onUnlocked: () -> Unit) {
                 row.forEach { k ->
                     Box(
                         Modifier.size(72.dp).clip(CircleShape)
-                            .background(if (k.isEmpty()) Color.Transparent else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
-                            .clickable(enabled = k.isNotEmpty()) { if (k == "<") { entry = entry.dropLast(1) } else press(k) },
+                            .background(if (k.isEmpty() && !bioOn) Color.Transparent else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                            .clickable(enabled = k.isNotEmpty() || bioOn) { if (k == "<") { entry = entry.dropLast(1) } else if (k.isEmpty()) askBio() else press(k) },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (k == "<") Icon(Icons.Rounded.Backspace, null) else Text(k, fontSize = 26.sp)
+                        if (k == "<") Icon(Icons.Rounded.Backspace, null) else if (k.isEmpty()) { if (bioOn) Icon(Icons.Rounded.Fingerprint, null, tint = MaterialTheme.colorScheme.primary) } else Text(k, fontSize = 26.sp)
                     }
                 }
             }

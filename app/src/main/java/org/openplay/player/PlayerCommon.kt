@@ -43,6 +43,15 @@ fun Intent.readPlaylist(): Pair<List<PlItem>, Int> {
 fun Context.titleOf(item: PlItem) = item.title.ifBlank { Formats.nameOf(this, item.uri) }
 
 fun Activity.enterImmersive() {
+    // draw edge to edge, also behind a notch or camera cut-out
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    if (android.os.Build.VERSION.SDK_INT >= 28) {
+        window.attributes = window.attributes.also {
+            it.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+    window.statusBarColor = android.graphics.Color.TRANSPARENT
+    window.navigationBarColor = android.graphics.Color.TRANSPARENT
     WindowCompat.getInsetsController(window, window.decorView).let {
         it.hide(WindowInsetsCompat.Type.systemBars())
         it.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

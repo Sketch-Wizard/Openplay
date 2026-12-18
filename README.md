@@ -26,3 +26,11 @@ Create your own private key before publishing to any store.
 
 ## License
 GPL-3.0-or-later (required because the FFmpeg decoder library NextLib is GPL-3.0). See LICENSE.
+
+## What's new in 0.10.0
+
+- New look: floating navigation bar with search button, bigger rounded cards, spring animations, Recently added folder, watched bars and NEW tags on thumbnails.
+- Library refreshes by itself (new files appear without reopening); pull down to refresh.
+- Player: steadier swipe seek (distance based), pinch to zoom, edge-to-edge video, repeat and shuffle, sleep timer, touch lock, A-B repeat, mute, screenshot, video info, subtitle size, colour and delay, audio-only mode.
+- Hide folders (Settings, Hidden folders), fingerprint unlock for Private.
+- Experimental AVI reader (DivX, Xvid, H.264 with MP3 or AC3 sound).

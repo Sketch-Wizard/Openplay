@@ -17,6 +17,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun build(): ExoPlayer {
         val p = ExoPlayer.Builder(this).setRenderersFactory(Decoders.factory(this))
+            .setMediaSourceFactory(openPlaySources(this))
             .setSeekParameters(SeekParameters.CLOSEST_SYNC).build()
         boost?.release()
         boost = Boost(p).also { it.set(Prefs.int(this, "boost", 100)) }

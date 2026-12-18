@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -31,7 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private const val REPO = "https://github.com/Sketch-Wizard/Openplay"
-private const val VERSION = "0.9.2"
+private const val VERSION = "0.10.0"
 private val audioLangs = listOf(
     "en" to "English", "es" to "Español", "ar" to "العربية", "hi" to "हिन्दी", "bn" to "বাংলা", "pt" to "Português",
     "ru" to "Русский", "ja" to "日本語", "fr" to "Français", "de" to "Deutsch", "id" to "Bahasa Indonesia",
@@ -54,6 +56,9 @@ fun SettingsScreen(onBack: () -> Unit) {
     var resume by remember { mutableStateOf(Prefs.bool(ctx, "resume", true)) }
     var lang by remember { mutableStateOf(Prefs.str(ctx, "lang", "")) }
     var af by remember { mutableStateOf(AllFiles.granted(ctx)) }
+    var hiddenSet by remember { mutableStateOf(Hidden.get(ctx)) }
+    var bio by remember { mutableStateOf(Prefs.bool(ctx, "bio", false)) }
+    val bioOk = remember { Bio.available(ctx) }
     val activity = ctx as? ComponentActivity
     DisposableEffect(Unit) {
         val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) af = AllFiles.granted(ctx) }
@@ -72,55 +77,66 @@ fun SettingsScreen(onBack: () -> Unit) {
 
     Column(Modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth()
-                .background(Brush.horizontalGradient(listOf(Color(0xFFFF9800), Color(0xFFE8590C))))
-                .statusBarsPadding().height(52.dp).padding(horizontal = 6.dp),
+            Modifier.fillMaxWidth().statusBarsPadding().padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) { Icon(Icons.Rounded.ArrowBack, null, tint = Color.White) }
-            Text(stringResource(R.string.settings), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            IconButton(onClick = onBack) { Icon(Icons.Rounded.ArrowBack, null) }
+            Text(stringResource(R.string.settings), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
         }
         Column(Modifier.verticalScroll(rememberScrollState())) {
             Section(stringResource(R.string.appearance))
-            ValueRow(Icons.Rounded.Palette, stringResource(R.string.theme), themes[AppState.theme]) { dialog = "theme" }
-            ValueRow(Icons.Rounded.Language, stringResource(R.string.language), langName) { dialog = "lang" }
+            Group {
+                ValueRow(Icons.Rounded.Palette, stringResource(R.string.theme), themes[AppState.theme]) { dialog = "theme" }
+                ValueRow(Icons.Rounded.Language, stringResource(R.string.language), langName) { dialog = "lang" }
+            }
             Section(stringResource(R.string.playback_defaults))
-            ValueRow(Icons.Rounded.Memory, stringResource(R.string.decoder), decoders[decoder].substringBefore(" ")) { dialog = "decoder" }
-            Text(
-                stringResource(if (Decoders.available(ctx)) R.string.dec_status_ok else R.string.dec_status_missing),
-                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                modifier = Modifier.padding(start = 56.dp, bottom = 6.dp)
-            )
-            ValueRow(Icons.Rounded.ScreenRotation, stringResource(R.string.video_orientation), orients[orient]) { dialog = "orient" }
-            ValueRow(Icons.Rounded.Speed, stringResource(R.string.playback_speed), "${speed}x") { dialog = "speed" }
-            ValueRow(Icons.Rounded.TouchApp, stringResource(R.string.swipe_sens), sens[swipe]) { dialog = "swipe" }
-            ValueRow(Icons.Rounded.Audiotrack, stringResource(R.string.audio_lang), audioName) { dialog = "audiolang" }
-            ValueRow(Icons.Rounded.AspectRatio, stringResource(R.string.aspect_ratio), resizes[resize]) { dialog = "resize" }
-            SwitchRow(Icons.Rounded.Headphones, stringResource(R.string.bg_play), stringResource(R.string.bg_play_sub), bg) {
-                bg = it; Prefs.setBool(ctx, "bg", it)
-            }
-            SwitchRow(Icons.Rounded.History, stringResource(R.string.resume), stringResource(R.string.resume_sub), resume) {
-                resume = it; Prefs.setBool(ctx, "resume", it)
-            }
-            ValueRow(Icons.Rounded.DeleteSweep, stringResource(R.string.clear_history), "") {
-                Recents.clear(ctx); Toast.makeText(ctx, ctx.getString(R.string.history_cleared), Toast.LENGTH_SHORT).show()
+            Group {
+                ValueRow(Icons.Rounded.Memory, stringResource(R.string.decoder), decoders[decoder].substringBefore(" ")) { dialog = "decoder" }
+                Text(
+                    stringResource(if (Decoders.available(ctx)) R.string.dec_status_ok else R.string.dec_status_missing),
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(start = 56.dp, bottom = 6.dp)
+                )
+                ValueRow(Icons.Rounded.ScreenRotation, stringResource(R.string.video_orientation), orients[orient]) { dialog = "orient" }
+                ValueRow(Icons.Rounded.Speed, stringResource(R.string.playback_speed), "${speed}x") { dialog = "speed" }
+                ValueRow(Icons.Rounded.TouchApp, stringResource(R.string.swipe_sens), sens[swipe]) { dialog = "swipe" }
+                ValueRow(Icons.Rounded.Audiotrack, stringResource(R.string.audio_lang), audioName) { dialog = "audiolang" }
+                ValueRow(Icons.Rounded.AspectRatio, stringResource(R.string.aspect_ratio), resizes[resize]) { dialog = "resize" }
+                SwitchRow(Icons.Rounded.Headphones, stringResource(R.string.bg_play), stringResource(R.string.bg_play_sub), bg) {
+                    bg = it; Prefs.setBool(ctx, "bg", it)
+                }
+                SwitchRow(Icons.Rounded.History, stringResource(R.string.resume), stringResource(R.string.resume_sub), resume) {
+                    resume = it; Prefs.setBool(ctx, "resume", it)
+                }
             }
             Text(
                 stringResource(R.string.settings_tip), fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
             )
-            if (AllFiles.supported()) {
-                ValueRow(Icons.Rounded.FolderOpen, stringResource(R.string.allfiles_title), stringResource(if (af) R.string.on else R.string.off)) {
-                    ctx.startActivity(AllFiles.settingsIntent(ctx))
+            Section(stringResource(R.string.nav_private))
+            Group {
+                if (bioOk) SwitchRow(Icons.Rounded.Fingerprint, stringResource(R.string.bio_unlock), stringResource(R.string.bio_sub), bio) {
+                    bio = it; Prefs.setBool(ctx, "bio", it)
+                }
+                ValueRow(Icons.Rounded.VisibilityOff, stringResource(R.string.hidden_folders), hiddenSet.size.toString()) { dialog = "hidden" }
+                if (AllFiles.supported()) {
+                    ValueRow(Icons.Rounded.FolderOpen, stringResource(R.string.allfiles_title), stringResource(if (af) R.string.on else R.string.off)) {
+                        ctx.startActivity(AllFiles.settingsIntent(ctx))
+                    }
+                }
+                ValueRow(Icons.Rounded.DeleteSweep, stringResource(R.string.clear_history), "") {
+                    Recents.clear(ctx); Toast.makeText(ctx, ctx.getString(R.string.history_cleared), Toast.LENGTH_SHORT).show()
                 }
             }
             Section(stringResource(R.string.help))
-            ValueRow(Icons.Rounded.Feedback, stringResource(R.string.feedback), stringResource(R.string.feedback_sub)) {
-                try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$REPO/issues"))) }
-                catch (e: Exception) { Toast.makeText(ctx, ctx.getString(R.string.no_browser), Toast.LENGTH_SHORT).show() }
+            Group {
+                ValueRow(Icons.Rounded.Feedback, stringResource(R.string.feedback), stringResource(R.string.feedback_sub)) {
+                    try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$REPO/issues"))) }
+                    catch (e: Exception) { Toast.makeText(ctx, ctx.getString(R.string.no_browser), Toast.LENGTH_SHORT).show() }
+                }
+                ValueRow(Icons.Rounded.Info, stringResource(R.string.about), "") { dialog = "about" }
             }
-            ValueRow(Icons.Rounded.Info, stringResource(R.string.about), stringResource(R.string.version, VERSION)) { dialog = "about" }
             Spacer(Modifier.navigationBarsPadding().height(24.dp))
         }
     }
@@ -159,24 +175,57 @@ fun SettingsScreen(onBack: () -> Unit) {
         "resize" -> ChoiceDialog(stringResource(R.string.aspect_ratio), resizes, resize, {
             resize = it; Prefs.setInt(ctx, "resize", it); dialog = null
         }, { dialog = null })
-        "about" -> AlertDialog(
+        "hidden" -> AlertDialog(
             onDismissRequest = { dialog = null },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(painterResource(R.drawable.logo), null, Modifier.size(36.dp))
-                    Spacer(Modifier.width(10.dp)); Text("OpenPlay $VERSION")
+            title = { Text(stringResource(R.string.hidden_folders)) },
+            text = {
+                if (hiddenSet.isEmpty()) Text(stringResource(R.string.hidden_none))
+                else Column(Modifier.verticalScroll(rememberScrollState())) {
+                    hiddenSet.sorted().forEach { k ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(Hidden.name(k), fontWeight = FontWeight.Medium)
+                                Text(k, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
+                            }
+                            TextButton(onClick = { hiddenSet = hiddenSet - k; Hidden.set(ctx, hiddenSet) }) { Text(stringResource(R.string.show_again)) }
+                        }
+                    }
                 }
             },
-            text = { Text(stringResource(R.string.about_text)) },
             confirmButton = { TextButton(onClick = { dialog = null }) { Text(stringResource(R.string.close)) } }
         )
+        "about" -> AlertDialog(
+            onDismissRequest = { dialog = null },
+            text = {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Image(painterResource(R.drawable.logo), null, Modifier.size(72.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("OpenPlay", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(R.string.dev_by), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(10.dp))
+                    Text("v$VERSION", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                }
+            },
+            confirmButton = { TextButton(onClick = { dialog = null }) { Text(stringResource(R.string.close)) } }
+        )
+        else -> {}
     }
+}
+
+@Composable
+private fun Group(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.padding(horizontal = 12.dp).fillMaxWidth().clip(RoundedCornerShape(26.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer).padding(vertical = 4.dp),
+        content = content
+    )
 }
 
 @Composable
 private fun Section(title: String) {
     Text(title, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp,
-        modifier = Modifier.padding(start = 20.dp, top = 18.dp, bottom = 4.dp))
+        modifier = Modifier.padding(start = 26.dp, top = 18.dp, bottom = 6.dp))
 }
 
 @Composable

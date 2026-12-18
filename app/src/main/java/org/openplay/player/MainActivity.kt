@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package org.openplay.player
 
@@ -12,6 +12,22 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.Toast
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -109,7 +125,11 @@ fun Root() {
     else Manifest.permission.READ_EXTERNAL_STORAGE
     var granted by remember { mutableStateOf(ctx.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
-    var videos by remember { mutableStateOf<List<Video>>(emptyList()) }
+    var allVideos by remember { mutableStateOf<List<Video>>(emptyList()) }
+    var hidden by remember { mutableStateOf(Hidden.get(ctx)) }
+    val videos = remember(allVideos, hidden) { allVideos.filter { it.folderKey !in hidden } }
+    var progress by remember { mutableStateOf(Progress.load(ctx)) }
+    var refreshing by remember { mutableStateOf(false) }
     val prefs = remember { ctx.getSharedPreferences("ui", Context.MODE_PRIVATE) }
     var sortKey by remember { mutableStateOf(SortKey.values().getOrElse(prefs.getInt("sort", 1)) { SortKey.DATE }) }
     var asc by remember { mutableStateOf(prefs.getBoolean("asc", false)) }
@@ -132,7 +152,7 @@ fun Root() {
     var resumeTick by remember { mutableIntStateOf(0) }
 
     DisposableEffect(Unit) {
-        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { recents = Recents.list(ctx); resumeTick++ } }
+        val o = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) { recents = Recents.list(ctx); progress = Progress.load(ctx); hidden = Hidden.get(ctx); reload++; resumeTick++ } }
         activity.lifecycle.addObserver(o)
         onDispose { activity.lifecycle.removeObserver(o) }
     }
@@ -144,7 +164,21 @@ fun Root() {
     }
 
     LaunchedEffect(Unit) { if (!granted) permLauncher.launch(perm) }
-    LaunchedEffect(granted, reload) { if (granted) videos = withContext(Dispatchers.IO) { queryVideos(ctx) } }
+    LaunchedEffect(granted, reload) {
+        if (granted) allVideos = withContext(Dispatchers.IO) { queryVideos(ctx) }
+        refreshing = false
+    }
+    LaunchedEffect(showSettings) { hidden = Hidden.get(ctx) }
+    // new files show up by themselves: watch the system video list
+    DisposableEffect(granted) {
+        val h = Handler(Looper.getMainLooper())
+        val run = Runnable { reload++ }
+        val obs = object : ContentObserver(h) {
+            override fun onChange(selfChange: Boolean) { h.removeCallbacks(run); h.postDelayed(run, 1000) }
+        }
+        if (granted) ctx.contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, obs)
+        onDispose { ctx.contentResolver.unregisterContentObserver(obs); h.removeCallbacks(run) }
+    }
     LaunchedEffect(tab) { selectMode = false; selected.clear(); if (tab >= 2) { searchOpen = false; query = "" } }
     BackHandler(searchOpen && !showSettings) { searchOpen = false; query = "" }
     BackHandler(selectMode && !showSettings) { selectMode = false; selected.clear() }
@@ -158,6 +192,10 @@ fun Root() {
     val folderHits = remember(sorted, q) {
         if (q.isEmpty()) emptyList()
         else sorted.groupBy { it.folderKey }.entries.filter { it.value.first().folder.contains(q, ignoreCase = true) }
+    }
+    val recentAdded = remember(videos) {
+        val cut = System.currentTimeMillis() / 1000 - 7 * 86400
+        videos.filter { it.dateAdded >= cut }.sortedByDescending { it.dateAdded }
     }
     val recentsShown = remember(recents, videos) { recents.filter { r -> videos.any { it.uri == r.uri } } }
 
@@ -335,6 +373,10 @@ fun Root() {
             Act.Private -> { val v = selectedVideos(); exitSelect(); if (v.isNotEmpty()) doLock(v) }
             Act.Delete -> dlg = Dlg.Delete(selectionTarget())
             Act.Share -> selectedVideos().firstOrNull()?.let { MediaOps.share(ctx, it) }
+            Act.Hide -> {
+                val v = selectedVideos(); exitSelect()
+                hidden = hidden + v.map { it.folderKey }; Hidden.set(ctx, hidden); toast(R.string.t_folder_hidden)
+            }
             else -> {}
         }
     }
@@ -343,19 +385,21 @@ fun Root() {
     if (showSettings) { SettingsScreen { showSettings = false }; return }
 
     Box(Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalProgress provides progress) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 if (selectMode) SelectionBar(
-                    selected.size, allSelected, selectingFolders, selected.size == 1,
+                    selected.size, allSelected,
                     onClose = { exitSelect() },
-                    onAll = { if (allSelected) selected.removeAll(currentKeys) else currentKeys.forEach { if (!selected.contains(it)) selected.add(it) } },
-                    onAction = { onSelectAction(it) })
-                else Header(searchOpen, query, { query = it },
-                    onSearch = { searchOpen = !searchOpen; if (!searchOpen) query = "" },
-                    onMenu = { showSettings = true }, searchEnabled = tab < 2)
+                    onAll = { if (allSelected) selected.removeAll(currentKeys) else currentKeys.forEach { if (!selected.contains(it)) selected.add(it) } })
+                else Header(onMenu = { showSettings = true })
             },
-            bottomBar = { NavBar(tab) { tab = it } }
+            bottomBar = {
+                if (selectMode) SelectionActions(selectingFolders, selected.size == 1, selected.size > 0) { onSelectAction(it) }
+                else FloatingBar(tab, { tab = it }, tab < 2, searchOpen, query, { query = it },
+                    onSearchToggle = { searchOpen = !searchOpen; if (!searchOpen) query = "" })
+            }
         ) { pad ->
             Column(Modifier.padding(pad).fillMaxSize()) {
                 if (tab < 2 && granted) {
@@ -366,7 +410,7 @@ fun Root() {
                         onOrder = { asc = !asc; prefs.edit().putBoolean("asc", asc).apply() },
                         onGrid = { grid = !grid; prefs.edit().putBoolean("grid", grid).apply() })
                 }
-                Box(Modifier.weight(1f)) {
+                val content: @Composable () -> Unit = {
                     when {
                         tab < 2 && !granted -> Column(Modifier.padding(24.dp)) {
                             Text(stringResource(R.string.grant_text))
@@ -377,15 +421,19 @@ fun Root() {
                             header = if (folderHits.isNotEmpty()) folderHitsHeader else null, sel = sel
                         ) { i -> ctx.openPlayer(shown.map { PlItem(it.uri, it.title) }, i) }
                         tab == 0 -> FoldersScreen(sorted, grid, openFolder, { openFolder = it }, onVideoLong, onFolderLong,
-                            header = if (recentsShown.isNotEmpty()) recentsHeader else null, sel = sel)
+                            header = if (recentsShown.isNotEmpty()) recentsHeader else null, sel = sel, recent = recentAdded)
                         tab == 1 -> VideoCollection(shown, grid, onVideoLong,
                             header = if (recentsShown.isNotEmpty()) recentsHeader else null, sel = sel
                         ) { i -> ctx.openPlayer(shown.map { PlItem(it.uri, it.title) }, i) }
                         tab == 2 -> StreamScreen()
-                        else -> PrivateScreen(vaultKey, videos, onAdd = { doLock(it) }, onChanged = { reload++ }, setBusy = { busy = it })
+                        else -> PrivateScreen(vaultKey, allVideos, onAdd = { doLock(it) }, onChanged = { reload++ }, setBusy = { busy = it })
                     }
                 }
+                if (tab < 2 && granted) {
+                    PullToRefreshBox(isRefreshing = refreshing, onRefresh = { refreshing = true; reload++ }, modifier = Modifier.weight(1f)) { content() }
+                } else Box(Modifier.weight(1f)) { content() }
             }
+        }
         }
 
         when (val d = dlg) {
@@ -403,6 +451,10 @@ fun Root() {
                     Act.Copy -> Dlg.Dest(d.t.videos, true)
                     Act.Share -> { MediaOps.share(ctx, d.t.videos.first()); null }
                     Act.Private -> { doLock(d.t.videos); null }
+                    Act.Hide -> {
+                        hidden = hidden + d.t.videos.map { it.folderKey }
+                        Hidden.set(ctx, hidden); toast(R.string.t_folder_hidden); null
+                    }
                     else -> null
                 }
             }, onDismiss = { dlg = null })
@@ -420,9 +472,9 @@ fun Root() {
                 stringResource(R.string.delete),
                 onOk = { dlg = null; exitSelect(); deleteVideos(d.t.videos) }, onDismiss = { dlg = null })
             is Dlg.Dest -> {
-                val opts = remember(d) { destinations(videos, d.videos.first().relPath) }
-                ChoiceDialog(stringResource(if (d.copy) R.string.copy_to else R.string.move_to), opts, -1, onPick = { i ->
-                    val dest = opts[i]; dlg = null; exitSelect()
+                val opts = remember(d) { destinations(allVideos, d.videos.first().relPath) }
+                DestSheet(stringResource(if (d.copy) R.string.copy_to else R.string.move_to), opts, onPick = { dest ->
+                    dlg = null; exitSelect()
                     if (d.copy) scope.launch {
                         busy = ctx.getString(R.string.busy_copying)
                         val ok = withContext(Dispatchers.IO) { d.videos.all { MediaOps.copy(ctx, it, dest) } }
@@ -460,7 +512,7 @@ fun Root() {
         busy?.let { msg ->
             // small banner: the app stays usable while videos are being moved
             Row(
-                Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp).clip(RoundedCornerShape(50))
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 100.dp).clip(RoundedCornerShape(50))
                     .background(Color(0xFF2A221B)).padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -472,58 +524,97 @@ fun Root() {
     }
 }
 
-@Composable
-fun Header(
-    searchOpen: Boolean, query: String, onQuery: (String) -> Unit,
-    onSearch: () -> Unit, onMenu: () -> Unit, searchEnabled: Boolean
-) {
-    Row(
-        Modifier.fillMaxWidth()
-            .background(Brush.horizontalGradient(listOf(Color(0xFFFF9800), Color(0xFFE8590C))))
-            .statusBarsPadding().height(52.dp).padding(start = 14.dp, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (searchOpen) {
-            IconButton(onClick = onSearch) { Icon(Icons.Rounded.ArrowBack, null, tint = Color.White) }
-            val focus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { focus.requestFocus() }
-            BasicTextField(
-                value = query, onValueChange = onQuery, singleLine = true,
-                textStyle = TextStyle(color = Color.White, fontSize = 17.sp),
-                cursorBrush = SolidColor(Color.White),
-                modifier = Modifier.weight(1f).focusRequester(focus),
-                decorationBox = { inner ->
-                    Box(contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) Text(stringResource(R.string.search_hint), color = Color.White.copy(alpha = 0.7f), fontSize = 17.sp)
-                        inner()
-                    }
-                }
-            )
-            if (query.isNotEmpty()) IconButton(onClick = { onQuery("") }) { Icon(Icons.Rounded.Close, null, tint = Color.White) }
-        } else {
-            Image(painterResource(R.drawable.logo), null, Modifier.size(30.dp))
-            Spacer(Modifier.width(10.dp))
-            Text("OpenPlay", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp, modifier = Modifier.weight(1f))
-            if (searchEnabled) IconButton(onClick = onSearch) {
-                Icon(Icons.Rounded.Search, stringResource(R.string.search), tint = Color.White)
-            }
-            IconButton(onClick = onMenu) { Icon(Icons.Rounded.Menu, stringResource(R.string.menu), tint = Color.White) }
-        }
-    }
+const val RECENT_KEY = "__recent__"
+
+/** Card press: small spring squash, light vibration on long press. */
+fun Modifier.bounceClick(onClick: () -> Unit, onLongClick: (() -> Unit)? = null): Modifier = composed {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val sc by animateFloatAsState(if (pressed) 0.95f else 1f, spring(dampingRatio = 0.55f, stiffness = 420f), label = "press")
+    val haptic = LocalHapticFeedback.current
+    this.graphicsLayer { scaleX = sc; scaleY = sc }.combinedClickable(
+        interactionSource = src, indication = null, onClick = onClick,
+        onLongClick = onLongClick?.let { l -> { haptic.performHapticFeedback(HapticFeedbackType.LongPress); l() } }
+    )
 }
 
 @Composable
-fun NavBar(selected: Int, onSelect: (Int) -> Unit) {
+fun Header(onMenu: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 18.dp, end = 6.dp, top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Image(painterResource(R.drawable.logo), null, Modifier.size(34.dp))
+        Spacer(Modifier.width(10.dp))
+        Text("OpenPlay", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold,
+            color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
+        IconButton(onClick = onMenu) { Icon(Icons.Rounded.Settings, stringResource(R.string.menu)) }
+    }
+}
+
+/** Floating pill: four tabs (the chosen one opens up to show its name) and a round search button. */
+@Composable
+fun FloatingBar(
+    selected: Int, onSelect: (Int) -> Unit, searchEnabled: Boolean,
+    searchOpen: Boolean, query: String, onQuery: (String) -> Unit, onSearchToggle: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
     val items: List<Pair<Int, ImageVector>> = listOf(
         R.string.nav_folders to Icons.Rounded.Folder, R.string.nav_videos to Icons.Rounded.VideoLibrary,
         R.string.nav_stream to Icons.Rounded.Link, R.string.nav_private to Icons.Rounded.Lock
     )
-    NavigationBar {
-        items.forEachIndexed { i, (label, icon) ->
-            NavigationBarItem(
-                selected = selected == i, onClick = { onSelect(i) },
-                icon = { Icon(icon, null) }, label = { Text(stringResource(label), maxLines = 1, fontSize = 12.sp) }
-            )
+    Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 10.dp)) {
+        if (searchOpen && searchEnabled) {
+            Surface(shape = CircleShape, color = cs.surfaceContainerHigh, shadowElevation = 6.dp, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onSearchToggle) { Icon(Icons.Rounded.ArrowBack, null) }
+                    val focus = remember { FocusRequester() }
+                    LaunchedEffect(Unit) { focus.requestFocus() }
+                    BasicTextField(
+                        value = query, onValueChange = onQuery, singleLine = true,
+                        textStyle = TextStyle(color = cs.onSurface, fontSize = 17.sp),
+                        cursorBrush = SolidColor(cs.primary),
+                        modifier = Modifier.weight(1f).focusRequester(focus),
+                        decorationBox = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (query.isEmpty()) Text(stringResource(R.string.search_hint), color = cs.onSurface.copy(alpha = 0.5f), fontSize = 17.sp)
+                                inner()
+                            }
+                        }
+                    )
+                    if (query.isNotEmpty()) IconButton(onClick = { onQuery("") }) { Icon(Icons.Rounded.Close, null) }
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(shape = CircleShape, color = cs.surfaceContainerHigh, shadowElevation = 6.dp, modifier = Modifier.weight(1f, fill = false)) {
+                    Row(Modifier.padding(5.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        items.forEachIndexed { i, (label, icon) ->
+                            val sel = selected == i
+                            val bg by animateColorAsState(if (sel) cs.primaryContainer else Color.Transparent, label = "navbg")
+                            Row(
+                                Modifier.clip(CircleShape).background(bg)
+                                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelect(i) }
+                                    .padding(horizontal = if (sel) 14.dp else 10.dp, vertical = 10.dp)
+                                    .animateContentSize(spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(icon, null, tint = if (sel) cs.onPrimaryContainer else cs.onSurfaceVariant)
+                                if (sel) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(label), maxLines = 1, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = cs.onPrimaryContainer)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (searchEnabled) Surface(
+                    shape = CircleShape, color = cs.primary, shadowElevation = 6.dp,
+                    modifier = Modifier.size(54.dp).clip(CircleShape).clickable(onClick = onSearchToggle)
+                ) {
+                    Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.Search, stringResource(R.string.search), tint = cs.onPrimary) }
+                }
+            }
         }
     }
 }
@@ -534,7 +625,7 @@ fun Toolbar(
     onSort: (SortKey) -> Unit, onOrder: () -> Unit, onGrid: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(count, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
         IconButton(onClick = onSelect) {
@@ -567,37 +658,45 @@ class SelectionState(val active: Boolean, val keys: Set<String>, val toggle: (St
 val NoSelection = SelectionState(false, emptySet()) {}
 
 @Composable
-fun SelectionBar(
-    count: Int, allSelected: Boolean, folders: Boolean, single: Boolean,
-    onClose: () -> Unit, onAll: () -> Unit, onAction: (Act) -> Unit
-) {
-    var menu by remember { mutableStateOf(false) }
+fun SelectionBar(count: Int, allSelected: Boolean, onClose: () -> Unit, onAll: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(28.dp)).background(cs.primaryContainer).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, null, tint = cs.onPrimaryContainer) }
+            Text(stringResource(R.string.n_selected, count), color = cs.onPrimaryContainer, fontWeight = FontWeight.Bold,
+                fontSize = 18.sp, modifier = Modifier.weight(1f))
+            IconButton(onClick = onAll) {
+                Icon(if (allSelected) Icons.Rounded.Deselect else Icons.Rounded.SelectAll,
+                    stringResource(if (allSelected) R.string.unselect_all else R.string.select_all), tint = cs.onPrimaryContainer)
+            }
+        }
+    }
+}
+
+/** Floating action pill shown at the bottom while selecting. */
+@Composable
+fun SelectionActions(folders: Boolean, single: Boolean, enabled: Boolean, onAction: (Act) -> Unit) {
+    val cs = MaterialTheme.colorScheme
     val source = if (folders) folderMenu else videoMenu
-    val acts = if (folders) listOf(Act.Details, Act.Private, Act.Delete)
+    val acts = if (folders) listOf(Act.Details, Act.Private, Act.Hide, Act.Delete)
     else listOfNotNull(Act.Details, Act.Move, Act.Copy, Act.Private, Act.Delete, if (single) Act.Share else null)
     val entries = acts.mapNotNull { a -> source.firstOrNull { it.first == a } }
-    Row(
-        Modifier.fillMaxWidth()
-            .background(Brush.horizontalGradient(listOf(Color(0xFFFF9800), Color(0xFFE8590C))))
-            .statusBarsPadding().height(52.dp).padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        shape = RoundedCornerShape(28.dp), color = cs.surfaceContainerHigh, shadowElevation = 6.dp,
+        modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        IconButton(onClick = onClose) { Icon(Icons.Rounded.Close, null, tint = Color.White) }
-        Text(stringResource(R.string.n_selected, count), color = Color.White, fontWeight = FontWeight.Bold,
-            fontSize = 18.sp, modifier = Modifier.weight(1f))
-        IconButton(onClick = onAll) {
-            Icon(if (allSelected) Icons.Rounded.Deselect else Icons.Rounded.SelectAll,
-                stringResource(if (allSelected) R.string.unselect_all else R.string.select_all), tint = Color.White)
-        }
-        Box {
-            IconButton(onClick = { menu = true }, enabled = count > 0) { Icon(Icons.Rounded.MoreVert, null, tint = Color.White) }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                entries.forEach { (act, icon, label) ->
-                    DropdownMenuItem(
-                        text = { Text(stringResource(label)) },
-                        leadingIcon = { Icon(icon, null) },
-                        onClick = { menu = false; onAction(act) }
-                    )
+        Row(Modifier.padding(6.dp)) {
+            entries.forEach { (act, icon, label) ->
+                Column(
+                    Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).clickable(enabled = enabled) { onAction(act) }.padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    val c = if (!enabled) cs.onSurface.copy(alpha = 0.35f) else if (act == Act.Delete) cs.error else cs.onSurface
+                    Icon(icon, null, tint = c)
+                    Text(stringResource(label), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = c)
                 }
             }
         }
@@ -607,7 +706,7 @@ fun SelectionBar(
 @Composable
 fun SelectOverlay(modifier: Modifier) {
     Box(
-        modifier.clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier.clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
         contentAlignment = Alignment.Center
     ) {
         Icon(Icons.Rounded.CheckCircle, null, tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(34.dp))
@@ -618,7 +717,7 @@ fun SelectOverlay(modifier: Modifier) {
 fun Thumb(uri: Uri, modifier: Modifier = Modifier) {
     val ctx = LocalContext.current
     val bmp by produceState<Bitmap?>(null, uri) { value = Thumbs.load(ctx, uri) }
-    Box(modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xFF2E2620)), contentAlignment = Alignment.Center) {
+    Box(modifier.clip(RoundedCornerShape(16.dp)).background(Color(0xFF2E2620)), contentAlignment = Alignment.Center) {
         val b = bmp
         if (b != null) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Icon(Icons.Rounded.PlayArrow, null, tint = Color.White.copy(alpha = 0.5f), modifier = Modifier.size(28.dp))
@@ -629,20 +728,57 @@ fun Thumb(uri: Uri, modifier: Modifier = Modifier) {
 fun DurationBadge(ms: Long, modifier: Modifier) {
     Text(
         fmtTime(ms), color = Color.White, fontSize = 11.sp,
-        modifier = modifier.padding(5.dp).clip(RoundedCornerShape(6.dp))
-            .background(Color.Black.copy(alpha = 0.7f)).padding(horizontal = 5.dp, vertical = 1.dp)
+        modifier = modifier.padding(6.dp).clip(RoundedCornerShape(8.dp))
+            .background(Color.Black.copy(alpha = 0.7f)).padding(horizontal = 6.dp, vertical = 1.dp)
     )
+}
+
+/** Thin watched-bar along the bottom of a thumbnail, or a small tick once the video is finished. */
+@Composable
+fun WatchMark(v: Video, modifier: Modifier = Modifier) {
+    val pos = LocalProgress.current[v.uri.toString()] ?: return
+    if (v.durationMs <= 0) return
+    val frac = (pos.toFloat() / v.durationMs).coerceIn(0f, 1f)
+    val primary = MaterialTheme.colorScheme.primary
+    if (frac >= 0.95f) {
+        Icon(Icons.Rounded.CheckCircle, null, tint = primary,
+            modifier = modifier.padding(6.dp).size(18.dp).background(Color.White.copy(alpha = 0.9f), CircleShape))
+    } else if (frac > 0.01f) {
+        Box(modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp))
+            .background(Color.White.copy(alpha = 0.3f))) {
+            Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(primary))
+        }
+    }
+}
+
+/** NEW tag for videos added in the last 3 days that were not played yet. */
+@Composable
+fun NewBadge(v: Video, modifier: Modifier = Modifier) {
+    val seen = LocalProgress.current.containsKey(v.uri.toString())
+    val now = remember { System.currentTimeMillis() / 1000 }
+    if (seen || now - v.dateAdded > 3 * 86400) return
+    Text(stringResource(R.string.new_badge), color = Color.Black, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+        modifier = modifier.padding(6.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.primary)
+            .padding(horizontal = 6.dp, vertical = 1.dp))
+}
+
+@Composable
+fun MoreButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Box(
+        modifier.padding(5.dp).size(28.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.45f)).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) { Icon(Icons.Rounded.MoreVert, stringResource(R.string.more), tint = Color.White, modifier = Modifier.size(18.dp)) }
 }
 
 @Composable
 fun RecentsRow(recents: List<Recent>, onOpen: (Recent) -> Unit) {
     val primary = MaterialTheme.colorScheme.primary
     Column(
-        Modifier.padding(horizontal = 4.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp))
-            .background(Brush.verticalGradient(listOf(primary.copy(alpha = 0.18f), primary.copy(alpha = 0.06f))))
-            .padding(bottom = 12.dp)
+        Modifier.padding(horizontal = 4.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(28.dp))
+            .background(Brush.verticalGradient(listOf(primary.copy(alpha = 0.20f), primary.copy(alpha = 0.06f))))
+            .padding(bottom = 14.dp)
     ) {
-        Row(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.History, null, tint = primary, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.continue_watching), style = MaterialTheme.typography.titleSmall,
@@ -650,14 +786,14 @@ fun RecentsRow(recents: List<Recent>, onOpen: (Recent) -> Unit) {
         }
         LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(recents, key = { it.uri.toString() }) { r ->
-                Column(Modifier.width(170.dp).clip(RoundedCornerShape(12.dp)).clickable { onOpen(r) }) {
+                Column(Modifier.width(170.dp).clip(RoundedCornerShape(16.dp)).bounceClick({ onOpen(r) })) {
                     Box {
                         Thumb(r.uri, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
                         val frac = if (r.durMs > 0) (r.posMs.toFloat() / r.durMs).coerceIn(0f, 1f) else 0f
                         Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.3f)))
                         Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(frac).height(3.dp).background(primary))
                     }
-                    Text(r.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+                    Text(r.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp, start = 2.dp))
                 }
             }
         }
@@ -684,19 +820,20 @@ fun VideoCollection(
                 val key = v.uri.toString()
                 val isSel = sel.keys.contains(key)
                 Column(
-                    Modifier.clip(RoundedCornerShape(12.dp)).background(if (isSel) tint else Color.Transparent)
-                        .combinedClickable(
-                            onClick = { if (sel.active) sel.toggle(key) else onOpen(i) },
-                            onLongClick = { if (sel.active) sel.toggle(key) else onLong(v) }
-                        ).padding(4.dp)
+                    Modifier.animateItem().clip(RoundedCornerShape(20.dp)).background(if (isSel) tint else Color.Transparent)
+                        .bounceClick({ if (sel.active) sel.toggle(key) else onOpen(i) }, { if (sel.active) sel.toggle(key) else onLong(v) })
+                        .padding(4.dp)
                 ) {
                     Box {
                         Thumb(v.uri, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
                         DurationBadge(v.durationMs, Modifier.align(Alignment.BottomEnd))
+                        WatchMark(v, Modifier.align(Alignment.BottomStart))
+                        NewBadge(v, Modifier.align(Alignment.TopStart))
                         if (isSel) SelectOverlay(Modifier.matchParentSize())
+                        else if (!sel.active) MoreButton({ onLong(v) }, Modifier.align(Alignment.TopEnd))
                     }
-                    Text(v.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 6.dp))
-                    Text(fmtSize(v.size), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    Text(v.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 6.dp, start = 2.dp))
+                    Text(fmtSize(v.size), fontSize = 11.sp, modifier = Modifier.padding(start = 2.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
         }
@@ -707,16 +844,16 @@ fun VideoCollection(
                 val key = v.uri.toString()
                 val isSel = sel.keys.contains(key)
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (isSel) tint else Color.Transparent)
-                        .combinedClickable(
-                            onClick = { if (sel.active) sel.toggle(key) else onOpen(i) },
-                            onLongClick = { if (sel.active) sel.toggle(key) else onLong(v) }
-                        ).padding(8.dp),
+                    Modifier.animateItem().fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(if (isSel) tint else Color.Transparent)
+                        .bounceClick({ if (sel.active) sel.toggle(key) else onOpen(i) }, { if (sel.active) sel.toggle(key) else onLong(v) })
+                        .padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box {
                         Thumb(v.uri, Modifier.width(128.dp).aspectRatio(16f / 9f))
                         DurationBadge(v.durationMs, Modifier.align(Alignment.BottomEnd))
+                        WatchMark(v, Modifier.align(Alignment.BottomStart))
+                        NewBadge(v, Modifier.align(Alignment.TopStart))
                         if (isSel) SelectOverlay(Modifier.matchParentSize())
                     }
                     Spacer(Modifier.width(14.dp))
@@ -725,6 +862,9 @@ fun VideoCollection(
                         Spacer(Modifier.height(2.dp))
                         Text("${v.folder} · ${fmtSize(v.size)}", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                    if (!sel.active) IconButton(onClick = { onLong(v) }) {
+                        Icon(Icons.Rounded.MoreVert, stringResource(R.string.more), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                     }
                 }
             }
@@ -736,7 +876,8 @@ fun VideoCollection(
 fun FoldersScreen(
     videos: List<Video>, grid: Boolean, open: String?, onOpen: (String?) -> Unit,
     onVideoLong: (Video) -> Unit, onFolderLong: (List<Video>) -> Unit,
-    header: (@Composable () -> Unit)? = null, sel: SelectionState = NoSelection, folderSelectable: Boolean = true
+    header: (@Composable () -> Unit)? = null, sel: SelectionState = NoSelection, folderSelectable: Boolean = true,
+    recent: List<Video> = emptyList()
 ) {
     val ctx = LocalContext.current
     BackHandler(open != null && !sel.active) { onOpen(null) }
@@ -744,24 +885,28 @@ fun FoldersScreen(
     val tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
     val current = open
     if (current != null) {
-        val list = groups[current].orEmpty()
+        val isRecent = current == RECENT_KEY
+        val list = if (isRecent) recent else groups[current].orEmpty()
         Column {
             Row(Modifier.fillMaxWidth().clickable { onOpen(null) }.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.ArrowBack, null)
                 Spacer(Modifier.width(8.dp))
-                Text(list.firstOrNull()?.folder ?: current, fontWeight = FontWeight.Bold)
+                Text(if (isRecent) stringResource(R.string.recently_added) else (list.firstOrNull()?.folder ?: current), fontWeight = FontWeight.Bold)
             }
             VideoCollection(list, grid, onVideoLong, sel = sel) { i ->
-                ctx.openPlayer(list.map { PlItem(it.uri, it.title) }, i, "folder:$current")
+                ctx.openPlayer(list.map { PlItem(it.uri, it.title) }, i, if (isRecent) "all" else "folder:$current")
             }
         }
         return
     }
-    val folders = groups.entries.toList()
+    val folders: List<Map.Entry<String, List<Video>>> =
+        (if (recent.isNotEmpty()) listOf<Map.Entry<String, List<Video>>>(java.util.AbstractMap.SimpleEntry(RECENT_KEY, recent)) else emptyList()) +
+            groups.entries.toList()
     if (folders.isEmpty()) {
         Column { header?.invoke(); Text(stringResource(R.string.no_folders), Modifier.padding(24.dp)) }
         return
     }
+    val primary = MaterialTheme.colorScheme.primary
     if (grid) {
         LazyVerticalGrid(
             GridCells.Adaptive(160.dp), contentPadding = PaddingValues(12.dp),
@@ -769,20 +914,27 @@ fun FoldersScreen(
         ) {
             if (header != null) item(span = { GridItemSpan(maxLineSpan) }) { header() }
             items(folders, key = { it.key }) { e ->
+                val isRecent = e.key == RECENT_KEY
+                val canSel = folderSelectable && !isRecent
                 val isSel = sel.keys.contains(e.key)
                 Column(
-                    Modifier.clip(RoundedCornerShape(12.dp)).background(if (isSel) tint else Color.Transparent)
-                        .combinedClickable(
-                            onClick = { if (sel.active && folderSelectable) sel.toggle(e.key) else onOpen(e.key) },
-                            onLongClick = { if (!sel.active) onFolderLong(e.value) else if (folderSelectable) sel.toggle(e.key) }
-                        ).padding(4.dp)
+                    Modifier.animateItem().clip(RoundedCornerShape(20.dp))
+                        .background(if (isSel) tint else if (isRecent) primary.copy(alpha = 0.12f) else Color.Transparent)
+                        .bounceClick(
+                            { if (sel.active && canSel) sel.toggle(e.key) else onOpen(e.key) },
+                            { if (isRecent) {} else if (!sel.active) onFolderLong(e.value) else if (canSel) sel.toggle(e.key) })
+                        .padding(4.dp)
                 ) {
                     Box {
                         Thumb(e.value.first().uri, Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                        if (isRecent) Icon(Icons.Rounded.Schedule, null, tint = Color.Black,
+                            modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(24.dp).background(primary, CircleShape).padding(4.dp))
                         if (isSel) SelectOverlay(Modifier.matchParentSize())
+                        else if (!sel.active && !isRecent) MoreButton({ onFolderLong(e.value) }, Modifier.align(Alignment.TopEnd))
                     }
-                    Text(e.value.first().folder, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 6.dp))
-                    Text(stringResource(R.string.videos_count, e.value.size), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    Text(if (isRecent) stringResource(R.string.recently_added) else e.value.first().folder, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        fontWeight = FontWeight.Medium, color = if (isRecent) primary else Color.Unspecified, modifier = Modifier.padding(top = 6.dp, start = 2.dp))
+                    Text(stringResource(R.string.videos_count, e.value.size), fontSize = 11.sp, modifier = Modifier.padding(start = 2.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                 }
             }
         }
@@ -790,29 +942,39 @@ fun FoldersScreen(
         LazyColumn(contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
             if (header != null) item { header() }
             items(folders, key = { it.key }) { e ->
+                val isRecent = e.key == RECENT_KEY
+                val canSel = folderSelectable && !isRecent
                 val isSel = sel.keys.contains(e.key)
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (isSel) tint else Color.Transparent)
-                        .combinedClickable(
-                            onClick = { if (sel.active && folderSelectable) sel.toggle(e.key) else onOpen(e.key) },
-                            onLongClick = { if (!sel.active) onFolderLong(e.value) else if (folderSelectable) sel.toggle(e.key) }
-                        ).padding(8.dp),
+                    Modifier.animateItem().fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                        .background(if (isSel) tint else if (isRecent) primary.copy(alpha = 0.12f) else Color.Transparent)
+                        .bounceClick(
+                            { if (sel.active && canSel) sel.toggle(e.key) else onOpen(e.key) },
+                            { if (isRecent) {} else if (!sel.active) onFolderLong(e.value) else if (canSel) sel.toggle(e.key) })
+                        .padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box {
                         Thumb(e.value.first().uri, Modifier.width(110.dp).aspectRatio(16f / 9f))
+                        if (isRecent) Icon(Icons.Rounded.Schedule, null, tint = Color.Black,
+                            modifier = Modifier.align(Alignment.TopStart).padding(5.dp).size(22.dp).background(primary, CircleShape).padding(4.dp))
                         if (isSel) SelectOverlay(Modifier.matchParentSize())
                     }
                     Spacer(Modifier.width(14.dp))
-                    Column {
-                        Text(e.value.first().folder, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                    Column(Modifier.weight(1f)) {
+                        Text(if (isRecent) stringResource(R.string.recently_added) else e.value.first().folder, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = if (isRecent) primary else Color.Unspecified)
                         Text(stringResource(R.string.videos_count, e.value.size), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                    }
+                    if (!sel.active && !isRecent) IconButton(onClick = { onFolderLong(e.value) }) {
+                        Icon(Icons.Rounded.MoreVert, stringResource(R.string.more), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
                     }
                 }
             }
         }
     }
 }
+
 
 @Composable
 fun StreamScreen() {

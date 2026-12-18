@@ -1,6 +1,9 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
 package org.openplay.player
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -19,8 +22,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
-enum class Act { Rename, Details, Share, Private, Move, Copy, Delete, Restore, Play, Select }
+enum class Act { Rename, Details, Share, Private, Move, Copy, Delete, Restore, Play, Select, Hide }
 
 data class MenuTarget(val title: String, val videos: List<Video>, val isFolder: Boolean, val multi: Boolean = false)
 
@@ -52,6 +56,7 @@ val folderMenu: List<MenuEntry> = listOf(
     Triple(Act.Rename, Icons.Rounded.Edit, R.string.rename_folder),
     Triple(Act.Details, Icons.Rounded.Info, R.string.details),
     Triple(Act.Private, Icons.Rounded.Lock, R.string.move_all_private),
+    Triple(Act.Hide, Icons.Rounded.VisibilityOff, R.string.hide_folder),
     Triple(Act.Delete, Icons.Rounded.Delete, R.string.delete_folder)
 )
 
@@ -65,24 +70,76 @@ val vaultMenu: List<MenuEntry> = listOf(
 
 @Composable
 fun ActionSheet(title: String, actions: List<MenuEntry>, onPick: (Act) -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss, confirmButton = {},
-        title = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column {
-                actions.forEach { (act, icon, label) ->
+    ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding()) {
+            Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, modifier = Modifier.padding(start = 8.dp, bottom = 10.dp))
+            actions.forEach { (act, icon, label) ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).clickable { onPick(act) }
+                        .padding(horizontal = 12.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(icon, null, tint = if (act == Act.Delete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(16.dp))
+                    Text(stringResource(label), style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+        }
+    }
+}
+
+/** Move / copy: a bottom sheet with the folders to choose from and a "New folder" entry. */
+@Composable
+fun DestSheet(title: String, options: List<String>, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    var naming by remember { mutableStateOf(false) }
+    if (naming) {
+        NameDialog(stringResource(R.string.new_folder), stringResource(R.string.folder_name),
+            onOk = { n -> naming = false; onPick("Movies/" + n.trim('/', ' ') + "/") }, onDismiss = { naming = false })
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp).navigationBarsPadding()) {
+            Text(title, style = MaterialTheme.typography.titleMedium,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, modifier = Modifier.padding(start = 8.dp, bottom = 8.dp))
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colorScheme.primaryContainer)
+                    .clickable { naming = true }.padding(horizontal = 12.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Rounded.CreateNewFolder, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                Spacer(Modifier.width(16.dp))
+                Text(stringResource(R.string.new_folder), color = MaterialTheme.colorScheme.onPrimaryContainer)
+            }
+            Spacer(Modifier.height(6.dp))
+            LazyColumn(Modifier.heightIn(max = 420.dp).padding(bottom = 20.dp)) {
+                itemsIndexed(options) { _, path ->
                     Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onPick(act) }
-                            .padding(horizontal = 8.dp, vertical = 12.dp),
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).clickable { onPick(path) }
+                            .padding(horizontal = 12.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Rounded.Folder, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(16.dp))
-                        Text(stringResource(label))
+                        Column {
+                            Text(Hidden.name(path), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(path, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f))
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+fun NameDialog(title: String, hint: String, onOk: (String) -> Unit, onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss, title = { Text(title) },
+        text = { OutlinedTextField(text, { text = it }, singleLine = true, label = { Text(hint) }) },
+        confirmButton = { TextButton(onClick = { if (text.isNotBlank()) onOk(text.trim()) }) { Text(stringResource(R.string.ok)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } }
     )
 }
 
