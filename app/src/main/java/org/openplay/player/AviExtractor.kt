@@ -283,10 +283,12 @@ class AviExtractor : Extractor {
     private fun finishWithoutIndex() {
         // no index: plays from the start, seeking jumps back to the start
         val start = moviStart
+        val dur: Long = durationUs
         out?.seekMap(object : SeekMap {
-            override fun isSeekable() = true
-            override fun getDurationUs() = durationUs
-            override fun getSeekPoints(timeUs: Long) = SeekMap.SeekPoints(SeekPoint(0, start))
+            override fun isSeekable(): Boolean = true
+            override fun getDurationUs(): Long = dur
+            override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints =
+                SeekMap.SeekPoints(SeekPoint(0, start))
         })
         state = S_SAMPLES
     }
